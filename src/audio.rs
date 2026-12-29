@@ -1,0 +1,216 @@
+use anyhow::{Context, Result, bail, ensure};
+use cpal::{
+    Device, FromSample, SampleFormat, SizedSample, StreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
+
+const RATE: u32 = 16_000;
+
+pub fn list_mics() -> Result<()> {
+    for (index, name) in mic_names()?.into_iter().enumerate() {
+        println!("{}\t{name}", index + 1);
+    }
+    Ok(())
+}
+
+pub fn mic_names() -> Result<Vec<String>> {
+    Ok(cpal::default_host()
+        .input_devices()
+        .context("Cannot enumerate microphones")?
+        .map(|device| device.name().unwrap_or_else(|_| "Unnamed input".into()))
+        .collect())
+}
+
+pub fn record(
+    index: Option<usize>,
+    before_capture: impl FnOnce(),
+    wait_for_stop: impl FnOnce(&mpsc::Receiver<cpal::StreamError>) -> Result<()>,
+) -> Result<Vec<f32>> {
+    let host = cpal::default_host();
+    let device = match index {
+        Some(index) => host
+            .input_devices()
+            .context("Cannot enumerate microphones")?
+            .nth(
+                index
+                    .checked_sub(1)
+                    .context("Microphone numbers start at 1")?,
+            )
+            .with_context(|| {
+                format!("Microphone {index} unavailable. Run `voxital listen --list-mics`.")
+            })?,
+        None => host
+            .default_input_device()
+            .context("No default microphone is available")?,
+    };
+    let supported = device
+        .default_input_config()
+        .context("Cannot configure microphone")?;
+    let config = supported.config();
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let (send_error, receive_error) = mpsc::channel();
+    let stream = match supported.sample_format() {
+        SampleFormat::I8 => input::<i8>(&device, &config, &samples, send_error),
+        SampleFormat::I16 => input::<i16>(&device, &config, &samples, send_error),
+        SampleFormat::I32 => input::<i32>(&device, &config, &samples, send_error),
+        SampleFormat::I64 => input::<i64>(&device, &config, &samples, send_error),
+        SampleFormat::U8 => input::<u8>(&device, &config, &samples, send_error),
+        SampleFormat::U16 => input::<u16>(&device, &config, &samples, send_error),
+        SampleFormat::U32 => input::<u32>(&device, &config, &samples, send_error),
+        SampleFormat::U64 => input::<u64>(&device, &config, &samples, send_error),
+        SampleFormat::F32 => input::<f32>(&device, &config, &samples, send_error),
+        SampleFormat::F64 => input::<f64>(&device, &config, &samples, send_error),
+        format => bail!("Unsupported microphone sample format {format:?}"),
+    }
+    .context("Cannot open microphone")?;
+    before_capture();
+    stream.play().context("Cannot start microphone")?;
+    wait_for_stop(&receive_error)?;
+    drop(stream);
+    if let Ok(error) = receive_error.try_recv() {
+        return Err(error).context("Microphone stream failed");
+    }
+    let samples = std::mem::take(&mut *samples.lock().unwrap());
+    ensure!(
+        samples
+            .iter()
+            .any(|&sample| sample.is_finite() && sample != 0.0),
+        "Microphone captured no signal. Check input mute and microphone permissions."
+    );
+    prepare(samples, config.sample_rate.0)
+}
+
+fn input<T: SizedSample>(
+    device: &Device,
+    config: &StreamConfig,
+    samples: &Arc<Mutex<Vec<f32>>>,
+    send_error: mpsc::Sender<cpal::StreamError>,
+) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    f32: FromSample<T>,
+{
+    let samples = Arc::clone(samples);
+    let channels = usize::from(config.channels);
+    device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            let mut samples = samples.lock().unwrap();
+            samples.extend(data.chunks_exact(channels).map(|frame| {
+                frame
+                    .iter()
+                    .map(|&sample| sample.to_sample::<f32>())
+                    .sum::<f32>()
+                    / channels as f32
+            }));
+        },
+        move |error| {
+            let _ = send_error.send(error);
+        },
+        Some(Duration::from_secs(2)),
+    )
+}
+
+pub fn wav(path: &Path) -> Result<Vec<f32>> {
+    let mut wav = hound::WavReader::open(path)
+        .with_context(|| format!("Cannot open WAV {}", path.display()))?;
+    let spec = wav.spec();
+    let channels = usize::from(spec.channels);
+    ensure!(channels > 0, "WAV has no channels");
+    let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1);
+    let samples = match spec.sample_format {
+        hound::SampleFormat::Float => wav.samples::<f32>().collect::<Result<Vec<_>, _>>(),
+        hound::SampleFormat::Int => wav
+            .samples::<i32>()
+            .map(|sample| sample.map(|sample| sample as f32 / scale))
+            .collect(),
+    }
+    .context("Cannot decode WAV samples")?;
+    ensure!(
+        samples.len() % channels == 0,
+        "WAV contains an incomplete audio frame"
+    );
+    let mono = samples
+        .chunks_exact(channels)
+        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .collect();
+    prepare(mono, spec.sample_rate)
+}
+
+fn prepare(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>> {
+    ensure!(
+        rate > 0 && !samples.is_empty(),
+        "Audio contains no usable samples"
+    );
+    ensure!(
+        samples.iter().all(|sample| sample.is_finite()),
+        "Audio contains non-finite samples"
+    );
+    if rate == RATE {
+        return Ok(samples);
+    }
+    let step = f64::from(rate) / f64::from(RATE);
+    let length = (samples.len() as f64 / step).ceil() as usize;
+    // shortcut: box averaging when downsampling, upgrade to a band-limited resampler for higher fidelity.
+    Ok((0..length)
+        .map(|index| {
+            let start = (index as f64 * step).min((samples.len() - 1) as f64);
+            let left = start as usize;
+            if rate > RATE {
+                let end = ((index + 1) as f64 * step).min(samples.len() as f64);
+                let sum = (left..end.ceil() as usize)
+                    .map(|i| {
+                        let weight = end.min((i + 1) as f64) - start.max(i as f64);
+                        f64::from(samples[i]) * weight
+                    })
+                    .sum::<f64>();
+                (sum / (end - start)) as f32
+            } else {
+                let fraction = start.fract() as f32;
+                samples[left] * (1.0 - fraction)
+                    + samples[(left + 1).min(samples.len() - 1)] * fraction
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsamples_to_whisper_rate() {
+        assert_eq!(
+            prepare(vec![0.0, 0.0, 0.75, 0.5], 48_000).unwrap(),
+            [0.25, 0.5]
+        );
+        assert_eq!(
+            prepare(vec![0.0, 1.0], 8_000).unwrap(),
+            [0.0, 0.5, 1.0, 1.0]
+        );
+        assert!(prepare(vec![], 16_000).is_err());
+    }
+
+    #[test]
+    fn decodes_and_downmixes_stereo_pcm() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut writer = hound::WavWriter::create(
+            file.path(),
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: RATE,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        writer.write_sample(16_384_i16).unwrap();
+        writer.write_sample(0_i16).unwrap();
+        writer.finalize().unwrap();
+        assert_eq!(wav(file.path()).unwrap(), [0.25]);
+    }
+}
