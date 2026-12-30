@@ -96,6 +96,28 @@ pub fn pull(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn remove(name: &str) -> Result<()> {
+    ensure!(
+        name == NAME,
+        "Unknown model {name:?}. Run `voxital models list`."
+    );
+    let path = path()?;
+    if remove_at(&path)? {
+        eprintln!("Removed {NAME} ({}).", path.display());
+    } else {
+        eprintln!("{NAME} is not installed.");
+    }
+    Ok(())
+}
+
+fn remove_at(path: &std::path::Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Cannot remove {}", path.display())),
+    }
+}
+
 fn verified(path: &std::path::Path) -> Result<bool> {
     let mut file =
         fs::File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
@@ -116,5 +138,15 @@ mod tests {
         fs::write(&path, b"incomplete").unwrap();
         assert!(!cached(&path).unwrap());
         assert!(!verified(&path).unwrap());
+    }
+
+    #[test]
+    fn removes_cached_model_and_handles_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        assert!(!remove_at(&path).unwrap());
+        fs::write(&path, b"model").unwrap();
+        assert!(remove_at(&path).unwrap());
+        assert!(!path.exists());
     }
 }

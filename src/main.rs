@@ -56,6 +56,9 @@ enum Command {
 enum Models {
     /// List available models and their cache status
     List,
+    /// Delete a cached model from disk
+    #[command(visible_aliases = ["rm", "delete"])]
+    Remove { model: String },
 }
 
 #[derive(Args)]
@@ -121,6 +124,9 @@ fn run(command: Command) -> Result<()> {
         Command::Models {
             command: Models::List,
         } => models::list(),
+        Command::Models {
+            command: Models::Remove { model },
+        } => models::remove(&model),
         Command::Pull { model } => models::pull(&model),
         Command::Listen(options) if options.list_mics => audio::list_mics(),
         Command::Listen(options) => listen(options),

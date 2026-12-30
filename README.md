@@ -31,6 +31,7 @@ The wizard saves settings in `${XDG_CONFIG_HOME:-~/.config}/voxital/settings`. R
 ```sh
 voxital models list
 voxital pull whisper-small
+voxital models remove whisper-small
 voxital listen
 ```
 
