@@ -9,7 +9,7 @@ Install current stable Rust for ARM64, the Xcode Command Line Tools, and CMake. 
 ```sh
 xcode-select --install
 brew install cmake
-cargo test
+cargo test --workspace
 cargo install --path .
 voxital --help
 ```
@@ -34,7 +34,7 @@ voxital pull whisper-small
 voxital listen
 ```
 
-On macOS, a short cue plays before recording begins and a different cue plays after recording stops. Wait for the recording prompt, say “The quick brown fox jumps over the lazy dog,” and press Enter. Expect those words on stdout. Prompts, download progress, and errors go to stderr. If macOS asks for microphone access, allow it for your terminal. You can also manage it in **System Settings → Privacy & Security → Microphone**, then relaunch the terminal if prompted.
+On macOS, a sound cue plays when recording begins and when recording stops (`classic` plays `Bottle` on both start and stop; `soft` plays `Purr` on start and `Frog` on stop; `silent` disables cues). Wait for the recording prompt, say “The quick brown fox jumps over the lazy dog,” and press Enter. Expect those words on stdout. Prompts, download progress, and errors go to stderr. If macOS asks for microphone access, allow it for your terminal. You can also manage it in **System Settings → Privacy & Security → Microphone**, then relaunch the terminal if prompted.
 
 The first pull downloads [Whisper Small](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small.bin) (488 MB) and verifies its SHA-256 before caching it in `~/.cache/voxital/models`. Set `VOXITAL_MODEL_DIR` to use another directory. Once the model is cached, transcription works offline and requires no API key.
 
@@ -72,7 +72,19 @@ On first use, allow **Input Monitoring** under **System Settings → Privacy & S
 3. Try a normal shortcut such as Right Command+C. It should reach the focused app without producing a transcript. A brief press arms nothing, and pressing another key during a longer hold discards the clip. Press Escape while holding the key to cancel explicitly.
 4. Press Ctrl+C in the terminal running Voxital to exit.
 
-Voxital resumes listening after each transcription. macOS may prevent event delivery during Secure Keyboard Entry, even with Input Monitoring enabled. Voxital does not read typed text or save keyboard events.
+Voxital resumes listening after each transcription and keeps the Whisper model loaded in memory across clips. macOS may prevent event delivery during Secure Keyboard Entry, even with Input Monitoring enabled. Voxital does not read typed text or save keyboard events.
+
+### Background service (macOS)
+
+You can run push-to-talk automatically in the background via a macOS `LaunchAgent` (auto-created at `~/Library/LaunchAgents/com.voxital.listen.plist` using your saved `voxital setup` configuration):
+
+```sh
+voxital start    # Create/refresh LaunchAgent and start in background
+voxital status   # Show running state and PID
+voxital stop     # Stop the background service
+```
+
+Logs are written to `~/Library/Logs/voxital.out.log` and `~/Library/Logs/voxital.err.log`. On first run as a background service, approve the macOS Microphone, Input Monitoring, and Accessibility prompts for `voxital`.
 
 ### Verify WAV transcription
 
