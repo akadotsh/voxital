@@ -2,6 +2,12 @@ mod audio;
 mod inference;
 mod keyboard;
 mod models;
+#[cfg(target_os = "macos")]
+#[path = "macos/permissions.rs"]
+mod permissions;
+#[cfg(target_os = "macos")]
+#[path = "macos/service.rs"]
+mod service;
 mod push_to_talk;
 mod setup;
 
@@ -23,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Diagnose permissions, microphones and model installation
+    Doctor,
     /// Choose and save recording preferences interactively
     Setup,
     /// Manage speech recognition models
@@ -34,6 +42,12 @@ enum Command {
     Pull { model: String },
     /// Record and transcribe from a microphone
     Listen(Listen),
+    /// Start the background listener service
+    Start,
+    /// Stop the background listener service
+    Stop,
+    /// Show background listener service status
+    Status,
     /// Transcribe a WAV file
     Transcribe { audio: PathBuf },
 }
@@ -84,6 +98,25 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<()> {
     match command {
+        Command::Doctor => {
+            #[cfg(target_os = "macos")]
+            permissions::report();
+            match models::installed() {
+                Ok(true) => println!("whisper-small: installed"),
+                Ok(false) => println!("whisper-small: missing (run voxital pull whisper-small)"),
+                Err(error) => println!("Model cache: {error:#}"),
+            }
+            match audio::mic_names() {
+                Ok(names) if names.is_empty() => println!("Microphones: none detected"),
+                Ok(names) => {
+                    for (index, name) in names.iter().enumerate() {
+                        println!("Microphone {}: {name}", index + 1);
+                    }
+                }
+                Err(error) => println!("Microphones: {error:#}"),
+            }
+            Ok(())
+        }
         Command::Setup => setup::run().map(|_| ()),
         Command::Models {
             command: Models::List,
@@ -91,6 +124,9 @@ fn run(command: Command) -> Result<()> {
         Command::Pull { model } => models::pull(&model),
         Command::Listen(options) if options.list_mics => audio::list_mics(),
         Command::Listen(options) => listen(options),
+        Command::Start => service_command(ServiceAction::Start),
+        Command::Stop => service_command(ServiceAction::Stop),
+        Command::Status => service_command(ServiceAction::Status),
         Command::Transcribe { audio: path } => {
             let model = models::require()?;
             transcribe(&model, &audio::wav(&path)?)
@@ -125,7 +161,10 @@ fn listen(options: Listen) -> Result<()> {
     let mic = options.mic.or(settings.mic);
     let sound = options.sound.unwrap_or(settings.sound);
     let model = models::require()?;
-    if let Some(hold) = explicit_mode.unwrap_or(settings.hold) {
+    let hold = explicit_mode.unwrap_or(settings.hold);
+    #[cfg(target_os = "macos")]
+    permissions::preflight(hold.is_some(), io::stdout().is_terminal())?;
+    if let Some(hold) = hold {
         return push_to_talk::listen(hold, mic, &model, sound);
     }
     let start_key = options.start_key.or(settings.start);
@@ -157,9 +196,10 @@ fn listen(options: Listen) -> Result<()> {
     let clip = audio::record(
         mic,
         || sound.play(true),
-        |errors| {
+        |errors, meter| {
             write!(io::stderr(), "Recording. Press {} to stop.\r\n", stop_key)?;
             loop {
+                meter();
                 if let Ok(error) = errors.try_recv() {
                     return Err(error).context("Microphone stream failed");
                 }
@@ -189,6 +229,28 @@ fn transcribe(model: &Path, samples: &[f32]) -> Result<()> {
         writeln!(io::stdout().lock(), "{text}").context("Cannot write transcript")?;
     }
     Ok(())
+}
+
+enum ServiceAction {
+    Start,
+    Stop,
+    Status,
+}
+
+fn service_command(action: ServiceAction) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        match action {
+            ServiceAction::Start => service::start(),
+            ServiceAction::Stop => service::stop(),
+            ServiceAction::Status => service::status(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = action;
+        anyhow::bail!("Background service management is currently available on macOS")
+    }
 }
 
 fn play_cue(sound: &str) {

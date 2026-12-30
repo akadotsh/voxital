@@ -22,11 +22,22 @@ pub fn transcribe(model: &Path, samples: &[f32]) -> Result<String> {
 
     let mut transcript = String::new();
     for segment in state.as_iter() {
-        transcript.push_str(
-            &segment
-                .to_str_lossy()
-                .context("Cannot read Whisper segment")?,
-        );
+        let text = segment
+            .to_str_lossy()
+            .context("Cannot read Whisper segment")?;
+        if !blank_segment(&text) {
+            transcript.push_str(&text);
+        }
     }
     Ok(transcript.trim().to_owned())
+}
+
+fn blank_segment(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("[BLANK_AUDIO]")
+}
+
+#[test]
+fn suppresses_only_standalone_blank_markers() {
+    assert!(blank_segment(" [BLANK_AUDIO] "));
+    assert!(!blank_segment("The marker is [BLANK_AUDIO]."));
 }

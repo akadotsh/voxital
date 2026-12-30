@@ -13,6 +13,8 @@ pub enum HoldKey {
     LeftControl,
     RightShift,
     LeftShift,
+    #[value(alias = "option+space")]
+    OptionSpace,
 }
 
 #[cfg(target_os = "macos")]

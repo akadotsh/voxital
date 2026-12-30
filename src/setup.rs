@@ -26,8 +26,7 @@ pub enum Sound {
 impl Sound {
     pub fn play(self, started: bool) {
         let cue = match (self, started) {
-            (Self::Classic, true) => "Tink",
-            (Self::Classic, false) => "Bottle",
+            (Self::Classic, _) => "Bottle",
             (Self::Soft, true) => "Purr",
             (Self::Soft, false) => "Frog",
             (Self::Silent, _) => return,
@@ -135,11 +134,30 @@ pub fn run() -> Result<Option<Settings>> {
     let raw = RawMode::enable()?;
     let mut out = io::stderr().lock();
     let settings = ask(&mut out, &microphones)?;
+    let download = if settings.is_some() && !crate::models::installed()? {
+        match select(
+            &mut out,
+            "Download Whisper Small (488 MB)?",
+            &["Download now", "Skip"],
+        )? {
+            Some(index) => index == 0,
+            None => {
+                drop(raw);
+                writeln!(out, "Setup cancelled.")?;
+                return Ok(None);
+            }
+        }
+    } else {
+        false
+    };
     drop(raw);
     if let Some(settings) = &settings {
         writeln!(out, "Saved to {}", settings.save()?.display())?;
     } else {
         writeln!(out, "Setup cancelled.")?;
+    }
+    if download {
+        crate::models::pull(crate::models::NAME)?;
     }
     Ok(settings)
 }

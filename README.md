@@ -14,9 +14,15 @@ cargo install --path .
 voxital --help
 ```
 
+## Check permissions and devices
+
+Run `voxital doctor` to see the terminal host, macOS permission status, detected input devices, and model installation. It reads status without prompting or recording. Before recording, `listen` checks Microphone access. Push-to-talk also checks Input Monitoring, and interactive auto-paste checks Accessibility. If macOS has already denied access, follow the terminal prompt to open the relevant System Settings pane. Voxital rechecks for up to one minute. If macOS requires a restart, quit the hosting terminal app completely, reopen it, and run the same command again.
+
 ## Interactive setup
 
 Run `voxital setup` after installation, or start `voxital listen` without options in an interactive terminal. On first use, Voxital asks how you want to record, which microphone to use, and which sound preset to play on macOS. Use the arrow keys and Enter to choose, press your preferred shortcut when asked, or press Escape to cancel.
+
+If Whisper Small is missing, setup offers to download it (488 MB). Choose Skip to download it later. During recording, a live mic meter appears on interactive stderr. Standalone Whisper `[BLANK_AUDIO]` markers are omitted from transcripts.
 
 The wizard saves settings in `${XDG_CONFIG_HOME:-~/.config}/voxital/settings`. Run `voxital setup` again to change them. You can override settings for a run with options such as `--manual`, `--hold-key right-option`, `--mic 2`, or `--sound silent`. The microphone selection uses the number shown by `voxital listen --list-mics`. Rerun setup if your input device list changes.
 
@@ -54,14 +60,15 @@ export VOXITAL_STOP_KEY=ctrl+s
 ```sh
 voxital listen --push-to-talk
 voxital listen --hold-key right-option --mic 1
+voxital listen --hold-key option-space
 ```
 
-`--push-to-talk` defaults to Right Command. Use `--hold-key` to choose the left or right Command, Option, Control, or Shift key. Set `VOXITAL_HOLD_KEY=right-option` in your shell profile to use that key and enable push-to-talk by default. Unset it to use your saved mode, or pass `--manual` to switch for one run. Manual start and stop shortcuts apply in manual mode.
+`--push-to-talk` defaults to Right Command. Use `--hold-key` to choose the left or right Command, Option, Control, or Shift key. With `option-space`, hold either Option, press and hold Space to record, then release Space to transcribe. Plain Space remains available for typing. Set `VOXITAL_HOLD_KEY=right-option` in your shell profile to use that key and enable push-to-talk by default. Unset it to use your saved mode, or pass `--manual` to switch for one run. Manual start and stop shortcuts apply in manual mode.
 
 On first use, allow **Input Monitoring** under **System Settings → Privacy & Security** for the launching terminal or Voxital, whichever macOS presents. Quit and reopen the terminal if prompted, then rerun the command. **Microphone** access is a separate permission. See [Apple’s input-monitoring explanation](https://developer.apple.com/videos/play/wwdc2019/701/) and [microphone settings](https://support.apple.com/guide/mac-help/control-access-to-the-microphone-on-mac-mchla1b1e1fe/mac).
 
 1. Keep `voxital listen --push-to-talk` running and focus a different app.
-2. Hold Right Command by itself until **Recording** appears, then speak. Release it to transcribe. The stop sound plays after capture closes. Repeat for another clip.
+2. Hold Right Command by itself, wait for the start sound to finish (or for **Recording** to appear in silent mode), then speak. Release it to transcribe and paste at the focused cursor. Keep the intended tab focused until the text appears. Voxital sends ⌘V without pressing Enter. Grant Accessibility to your terminal when prompted. Redirect stdout to keep transcripts in a file instead. If paste permission is missing, focus moves to another app, or Secure Keyboard Entry is enabled, the transcript appears in the Voxital terminal. The stop sound plays after capture closes. Repeat for another clip.
 3. Try a normal shortcut such as Right Command+C. It should reach the focused app without producing a transcript. A brief press arms nothing, and pressing another key during a longer hold discards the clip. Press Escape while holding the key to cancel explicitly.
 4. Press Ctrl+C in the terminal running Voxital to exit.
 

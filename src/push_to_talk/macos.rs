@@ -3,10 +3,22 @@ use anyhow::{Context, Result, ensure};
 use std::{
     cell::Cell,
     ffi::c_void,
+    io::{self, IsTerminal, Write},
     path::Path,
     ptr::null,
     time::{Duration, Instant},
 };
+
+unsafe extern "C" {
+    fn voxital_register_option_space(
+        context: Ref,
+        callback: unsafe extern "C" fn(Ref, bool),
+    ) -> Ref;
+    fn voxital_unregister_option_space(handle: Ref);
+    fn voxital_dispatch_option_space();
+    fn voxital_front_app() -> i32;
+    fn voxital_paste(target: i32, bytes: *const u8, length: usize) -> *const std::ffi::c_char;
+}
 
 type Ref = *mut c_void;
 type TapCallback = unsafe extern "C" fn(Ref, u32, Ref, Ref) -> Ref;
@@ -26,7 +38,6 @@ const HOLD_DELAY: Duration = Duration::from_millis(220);
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
-    fn CGRequestListenEventAccess() -> bool;
     fn CGEventTapCreate(
         location: u32,
         placement: u32,
@@ -64,6 +75,7 @@ enum State {
     Cancelled,
     Paused,
     Interrupted,
+    TimedOut,
 }
 
 struct Input {
@@ -77,6 +89,7 @@ impl Input {
     fn new(key: HoldKey) -> Self {
         // Virtual keycodes from Events.h, side flags from IOLLEvent.h.
         let (keycode, side, family) = match key {
+            HoldKey::OptionSpace => (0x31, 0x60, 1 << 19),
             HoldKey::RightCommand => (0x36, 0x10, 1 << 20),
             HoldKey::LeftCommand => (0x37, 0x08, 1 << 20),
             HoldKey::RightOption => (0x3d, 0x40, 1 << 19),
@@ -110,6 +123,16 @@ impl Input {
         self.state.set(next);
     }
 
+    fn hotkey(&self, pressed: bool, now: Instant) {
+        let state = match (self.state.get(), pressed) {
+            (State::Idle, true) => State::Pending(now),
+            (State::Recording, false) => State::Released,
+            (State::Pending(_) | State::Blocked, false) => State::Idle,
+            (state, _) => state,
+        };
+        self.state.set(state);
+    }
+
     fn key_down(&self) {
         match self.state.get() {
             State::Pending(_) => self.state.set(State::Blocked),
@@ -128,7 +151,12 @@ impl Input {
     }
 }
 
+unsafe extern "C" fn option_space(context: Ref, pressed: bool) {
+    unsafe { &*context.cast::<Input>() }.hotkey(pressed, Instant::now());
+}
+
 struct Tap {
+    hotkey: Ref,
     port: Ref,
     source: Ref,
     run_loop: Ref,
@@ -137,13 +165,6 @@ struct Tap {
 
 impl Tap {
     fn open(key: HoldKey) -> Result<Self> {
-        // SAFETY: These permission calls take no arguments and return a C bool.
-        let permitted = unsafe { CGPreflightListenEventAccess() || CGRequestListenEventAccess() };
-        ensure!(
-            permitted,
-            "Allow Input Monitoring in System Settings > Privacy & Security for the launching terminal or Voxital, then relaunch and retry."
-        );
-
         let input = Box::new(Input::new(key));
         let user = (&*input as *const Input).cast_mut().cast();
         // SAFETY: The input is heap allocated and outlives the tap and its run-loop source.
@@ -169,12 +190,21 @@ impl Tap {
             }
             let run_loop = CFRunLoopGetCurrent();
             CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
-            Ok(Self {
+            let mut tap = Self {
+                hotkey: std::ptr::null_mut(),
                 port,
                 source,
                 run_loop,
                 input,
-            })
+            };
+            if matches!(key, HoldKey::OptionSpace) {
+                tap.hotkey = voxital_register_option_space(user, option_space);
+                ensure!(
+                    !tap.hotkey.is_null(),
+                    "Could not reserve Option+Space. Check for a conflicting system or app shortcut, or choose another hold key."
+                );
+            }
+            Ok(tap)
         }
     }
 
@@ -182,9 +212,20 @@ impl Tap {
         // SAFETY: The source is attached to this thread's current run loop.
         unsafe {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, 0);
+            if !self.hotkey.is_null() {
+                voxital_dispatch_option_space();
+            }
+            ensure!(
+                self.input.state.get() != State::TimedOut,
+                "Keyboard listener timed out while processing events. Restart voxital listen."
+            );
+            ensure!(
+                CGEventTapIsEnabled(self.port) || CGPreflightListenEventAccess(),
+                "Input Monitoring was revoked. Grant access to the terminal host, then restart listen."
+            );
             ensure!(
                 CGEventTapIsEnabled(self.port) && self.input.state.get() != State::Interrupted,
-                "macOS interrupted the keyboard listener. Check Input Monitoring or Secure Keyboard Entry, then restart listen."
+                "macOS interrupted the keyboard listener. Restart voxital listen."
             );
         }
         Ok(())
@@ -199,6 +240,9 @@ impl Tap {
     fn resume(&self) {
         // SAFETY: Drain pending callbacks while the input is still paused, then re-enable.
         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, 0) };
+        if !self.hotkey.is_null() {
+            unsafe { voxital_dispatch_option_space() };
+        }
         self.input.state.set(if self.input.held() {
             State::Blocked
         } else {
@@ -212,6 +256,9 @@ impl Drop for Tap {
     fn drop(&mut self) {
         // SAFETY: Remove the source and invalidate the port before freeing callback data.
         unsafe {
+            if !self.hotkey.is_null() {
+                voxital_unregister_option_space(self.hotkey);
+            }
             CFRunLoopRemoveSource(self.run_loop, self.source, kCFRunLoopDefaultMode);
             CFMachPortInvalidate(self.port);
             CFRelease(self.source);
@@ -227,15 +274,26 @@ unsafe extern "C" fn observe(_: Ref, kind: u32, event: Ref, user: Ref) -> Ref {
         match kind {
             FLAGS_CHANGED if !event.is_null() => {
                 let flags = unsafe { CGEventGetFlags(event) };
-                let is_activation = input.state.get() == State::Idle
+                let is_activation = input.keycode != 0x31
+                    && input.state.get() == State::Idle
                     && flags & input.side != 0
                     && unsafe { CGEventGetIntegerValueField(event, KEYCODE_FIELD) }
                         == i64::from(input.keycode);
                 input.modifier(is_activation, flags, Instant::now());
             }
             // Any key cancels an in-progress hold. No keycode or text is read here.
-            KEY_DOWN => input.key_down(),
-            TAP_DISABLED_TIMEOUT | TAP_DISABLED_USER => input.state.set(State::Interrupted),
+            KEY_DOWN => {
+                // Carbon delivers the reserved chord separately. Ignore its Space repeats.
+                if input.keycode != 0x31
+                    || !matches!(input.state.get(), State::Pending(_) | State::Recording)
+                    || event.is_null()
+                    || unsafe { CGEventGetIntegerValueField(event, KEYCODE_FIELD) } != 0x31
+                {
+                    input.key_down();
+                }
+            }
+            TAP_DISABLED_TIMEOUT => input.state.set(State::TimedOut),
+            TAP_DISABLED_USER => input.state.set(State::Interrupted),
             _ => {}
         }
     }
@@ -267,10 +325,15 @@ pub fn listen(
         let mut cancelled = false;
         let clip = crate::audio::record(
             mic,
-            || {},
-            |errors| {
+            || sound.play(true),
+            |errors, meter| {
+                if !tap.input.held() {
+                    cancelled = true;
+                    return Ok(());
+                }
                 eprintln!("Recording.");
                 loop {
+                    meter();
                     tap.poll()?;
                     match tap.input.state.get() {
                         State::Released => return Ok(()),
@@ -293,8 +356,26 @@ pub fn listen(
         if !cancelled {
             let clip = clip.context("Check your input device and allow microphone access in System Settings > Privacy & Security > Microphone")?;
             tap.pause();
+            let target = io::stdout()
+                .is_terminal()
+                .then(|| unsafe { voxital_front_app() });
             sound.play(false);
-            crate::transcribe(model, &clip)?;
+            let text = crate::inference::transcribe(model, &clip)?;
+            if !text.is_empty() {
+                if let Some(target) = target {
+                    // The native helper borrows the UTF-8 bytes and returns a static diagnostic.
+                    let error = unsafe { voxital_paste(target, text.as_ptr(), text.len()) };
+                    if !error.is_null() {
+                        eprintln!(
+                            "{}",
+                            unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy()
+                        );
+                        writeln!(io::stdout().lock(), "{text}")?;
+                    }
+                } else {
+                    writeln!(io::stdout().lock(), "{text}")?;
+                }
+            }
             tap.resume();
         } else if tap.input.state.get() == State::Cancelled {
             tap.input.state.set(if tap.input.held() {
@@ -311,6 +392,20 @@ pub fn listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn option_space_requires_the_registered_chord() {
+        let input = Input::new(HoldKey::OptionSpace);
+        let now = Instant::now();
+        input.key_down(); // Plain Space.
+        input.modifier(false, 0x40 | input.family, now); // Option alone.
+        assert_eq!(input.state.get(), State::Idle);
+        input.hotkey(true, now);
+        assert!(input.ready(now + HOLD_DELAY));
+        input.state.set(State::Recording);
+        input.hotkey(false, now);
+        assert_eq!(input.state.get(), State::Released);
+    }
 
     #[test]
     fn activation_requires_a_hold_and_its_own_side() {

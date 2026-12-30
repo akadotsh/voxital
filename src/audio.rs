@@ -4,9 +4,10 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use std::{
+    io::IsTerminal,
     path::Path,
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const RATE: u32 = 16_000;
@@ -29,7 +30,7 @@ pub fn mic_names() -> Result<Vec<String>> {
 pub fn record(
     index: Option<usize>,
     before_capture: impl FnOnce(),
-    wait_for_stop: impl FnOnce(&mpsc::Receiver<cpal::StreamError>) -> Result<()>,
+    wait_for_stop: impl FnOnce(&mpsc::Receiver<cpal::StreamError>, &mut dyn FnMut()) -> Result<()>,
 ) -> Result<Vec<f32>> {
     let host = cpal::default_host();
     let device = match index {
@@ -70,7 +71,33 @@ pub fn record(
     .context("Cannot open microphone")?;
     before_capture();
     stream.play().context("Cannot start microphone")?;
-    wait_for_stop(&receive_error)?;
+    let visible = std::io::stderr().is_terminal();
+    let mut last_update = None;
+    let result = wait_for_stop(&receive_error, &mut || {
+        if !visible
+            || last_update.is_some_and(|last: Instant| last.elapsed() < Duration::from_millis(100))
+        {
+            return;
+        }
+        let peak = {
+            let data = samples.lock().unwrap();
+            let start = data
+                .len()
+                .saturating_sub((config.sample_rate.0 / 10) as usize);
+            data[start..]
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+        };
+        let bars = ((peak.max(0.001).log10() + 3.0) * 4.0)
+            .clamp(0.0, 12.0)
+            .round() as usize;
+        eprint!("\rMic [{}{}]", "#".repeat(bars), "-".repeat(12 - bars));
+        last_update = Some(Instant::now());
+    });
+    if last_update.is_some() {
+        eprint!("\r                    \r");
+    }
+    result?;
     drop(stream);
     if let Ok(error) = receive_error.try_recv() {
         return Err(error).context("Microphone stream failed");

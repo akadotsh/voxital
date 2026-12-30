@@ -25,8 +25,12 @@ fn cached(path: &std::path::Path) -> Result<bool> {
     }
 }
 
+pub fn installed() -> Result<bool> {
+    cached(&path()?)
+}
+
 pub fn list() -> Result<()> {
-    let status = if cached(&path()?)? {
+    let status = if installed()? {
         "installed"
     } else {
         "available"
