@@ -15,7 +15,7 @@ categories = ["command-line-utilities", "multimedia::audio"]
 
 [dependencies]
 anyhow = "1"
-clack-rs = { path = "crates/clack-rs" }
+clack-rs = { version = "0.1.0", path = "crates/clack-rs" }
 clap = { version = "4", features = ["derive", "env"] }
 cpal = "0.15.3"
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
