@@ -14,7 +14,7 @@ void voxital_request_mic(void) {
             (void)granted;
             dispatch_semaphore_signal(done);
         }];
-        while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0)
+        for (int i = 0; i < 1200 && dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0; i++)
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
     }
 }

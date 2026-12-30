@@ -215,17 +215,37 @@ impl Tap {
             if !self.hotkey.is_null() {
                 voxital_dispatch_option_space();
             }
+            if !CGEventTapIsEnabled(self.port)
+                || matches!(self.input.state.get(), State::TimedOut | State::Interrupted)
+            {
+                ensure!(
+                    CGPreflightListenEventAccess(),
+                    "Input Monitoring was revoked. Grant access to the terminal host, then restart listen."
+                );
+                // macOS can transiently disable an event tap while audio starts or hotkeys fire.
+                // Re-enable it automatically if Input Monitoring is still granted.
+                CGEventTapEnable(self.port, true);
+                if CGEventTapIsEnabled(self.port)
+                    && matches!(self.input.state.get(), State::TimedOut | State::Interrupted)
+                {
+                    self.input.state.set(if self.input.held() {
+                        State::Recording
+                    } else {
+                        State::Idle
+                    });
+                }
+            }
             ensure!(
                 self.input.state.get() != State::TimedOut,
                 "Keyboard listener timed out while processing events. Restart voxital listen."
             );
             ensure!(
-                CGEventTapIsEnabled(self.port) || CGPreflightListenEventAccess(),
-                "Input Monitoring was revoked. Grant access to the terminal host, then restart listen."
+                self.input.state.get() != State::Interrupted,
+                "macOS interrupted the keyboard listener (disabled by user/system). Restart voxital listen."
             );
             ensure!(
-                CGEventTapIsEnabled(self.port) && self.input.state.get() != State::Interrupted,
-                "macOS interrupted the keyboard listener. Restart voxital listen."
+                CGEventTapIsEnabled(self.port),
+                "macOS disabled the keyboard listener event tap. Restart voxital listen."
             );
         }
         Ok(())
@@ -306,6 +326,7 @@ pub fn listen(
     model: &Path,
     sound: crate::setup::Sound,
 ) -> Result<()> {
+    let transcriber = crate::inference::Transcriber::load(model)?;
     let tap = Tap::open(key)?;
     let name = clap::ValueEnum::to_possible_value(&key).context("Invalid hold key")?;
     eprintln!(
@@ -323,6 +344,7 @@ pub fn listen(
         }
         tap.input.state.set(State::Recording);
         let mut cancelled = false;
+        let mut tap_error = None;
         let clip = crate::audio::record(
             mic,
             || sound.play(true),
@@ -331,10 +353,15 @@ pub fn listen(
                     cancelled = true;
                     return Ok(());
                 }
-                eprintln!("Recording.");
+                if !io::stderr().is_terminal() {
+                    eprintln!("Recording.");
+                }
                 loop {
                     meter();
-                    tap.poll()?;
+                    if let Err(error) = tap.poll() {
+                        tap_error = Some(error);
+                        return Ok(());
+                    }
                     match tap.input.state.get() {
                         State::Released => return Ok(()),
                         State::Cancelled => {
@@ -353,6 +380,9 @@ pub fn listen(
                 }
             },
         );
+        if let Some(error) = tap_error {
+            return Err(error);
+        }
         if !cancelled {
             let clip = clip.context("Check your input device and allow microphone access in System Settings > Privacy & Security > Microphone")?;
             tap.pause();
@@ -360,7 +390,7 @@ pub fn listen(
                 .is_terminal()
                 .then(|| unsafe { voxital_front_app() });
             sound.play(false);
-            let text = crate::inference::transcribe(model, &clip)?;
+            let text = transcriber.transcribe(&clip)?;
             if !text.is_empty() {
                 if let Some(target) = target {
                     // The native helper borrows the UTF-8 bytes and returns a static diagnostic.

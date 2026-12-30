@@ -24,12 +24,14 @@ const char *voxital_paste(int target, const unsigned char *bytes, size_t length)
         NSMutableArray *saved = [NSMutableArray array];
         for (NSPasteboardItem *item in board.pasteboardItems) {
             NSPasteboardItem *copy = [NSPasteboardItem new];
+            BOOL hasData = NO;
             for (NSString *type in item.types) {
                 NSData *data = [item dataForType:type];
-                if (!data || ![copy setData:data forType:type])
-                    return "Could not preserve the clipboard.";
+                if (data && [copy setData:data forType:type])
+                    hasData = YES;
             }
-            [saved addObject:copy];
+            if (hasData)
+                [saved addObject:copy];
         }
 
         NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];

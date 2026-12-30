@@ -5,10 +5,10 @@ mod models;
 #[cfg(target_os = "macos")]
 #[path = "macos/permissions.rs"]
 mod permissions;
+mod push_to_talk;
 #[cfg(target_os = "macos")]
 #[path = "macos/service.rs"]
 mod service;
-mod push_to_talk;
 mod setup;
 
 use anyhow::{Context, Result, ensure};
