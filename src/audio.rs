@@ -3,14 +3,16 @@ use cpal::{
     Device, FromSample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use crossterm::terminal::{Clear, ClearType};
 use std::{
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     path::Path,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
 const RATE: u32 = 16_000;
+const MAX_RECORD_SECONDS: usize = 300;
 
 pub fn list_mics() -> Result<()> {
     for (index, name) in mic_names()?.into_iter().enumerate() {
@@ -72,37 +74,73 @@ pub fn record(
     before_capture();
     stream.play().context("Cannot start microphone")?;
     let visible = std::io::stderr().is_terminal();
+    let started = Instant::now();
     let mut last_update = None;
+    let mut smoothed = 0.0_f32;
     let result = wait_for_stop(&receive_error, &mut || {
         if !visible
-            || last_update.is_some_and(|last: Instant| last.elapsed() < Duration::from_millis(100))
+            || last_update.is_some_and(|last: Instant| last.elapsed() < Duration::from_millis(60))
         {
             return;
         }
         let peak = {
-            let data = samples.lock().unwrap();
+            let data = samples.lock().unwrap_or_else(|e| e.into_inner());
             let start = data
                 .len()
-                .saturating_sub((config.sample_rate.0 / 10) as usize);
+                .saturating_sub((config.sample_rate.0 / 15) as usize);
             data[start..]
                 .iter()
                 .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
         };
-        let bars = ((peak.max(0.001).log10() + 3.0) * 4.0)
-            .clamp(0.0, 12.0)
-            .round() as usize;
-        eprint!("\rMic [{}{}]", "#".repeat(bars), "-".repeat(12 - bars));
+        smoothed = (smoothed * 0.45).max(peak);
+        let level = ((smoothed.max(0.001).log10() + 3.0) / 3.0).clamp(0.0, 1.0);
+        let width = 16_usize;
+        let filled = (level * width as f32).round() as usize;
+        let mut bar = String::with_capacity(width * 12);
+        for i in 0..width {
+            if i < filled {
+                let color = if i >= 13 {
+                    "\x1b[31m"
+                } else if i >= 9 {
+                    "\x1b[33m"
+                } else {
+                    "\x1b[32m"
+                };
+                bar.push_str(color);
+                bar.push('█');
+            } else {
+                bar.push_str("\x1b[90m░");
+            }
+        }
+        bar.push_str("\x1b[0m");
+        let elapsed = started.elapsed().as_secs();
+        let mins = elapsed / 60;
+        let secs = elapsed % 60;
+        let dot = if (started.elapsed().as_millis() / 500).is_multiple_of(2) {
+            "\x1b[91m●\x1b[0m"
+        } else {
+            "\x1b[31m●\x1b[0m"
+        };
+        let mut err = std::io::stderr().lock();
+        let _ = write!(
+            err,
+            "\r{}{dot} \x1b[1mRecording\x1b[0m  \x1b[2m{mins}:{secs:02}\x1b[0m  {bar}",
+            Clear(ClearType::CurrentLine)
+        );
+        let _ = err.flush();
         last_update = Some(Instant::now());
     });
     if last_update.is_some() {
-        eprint!("\r                    \r");
+        let mut err = std::io::stderr().lock();
+        let _ = write!(err, "\r{}", Clear(ClearType::CurrentLine));
+        let _ = err.flush();
     }
     result?;
     drop(stream);
     if let Ok(error) = receive_error.try_recv() {
         return Err(error).context("Microphone stream failed");
     }
-    let samples = std::mem::take(&mut *samples.lock().unwrap());
+    let samples = std::mem::take(&mut *samples.lock().unwrap_or_else(|e| e.into_inner()));
     ensure!(
         samples
             .iter()
@@ -123,11 +161,16 @@ where
 {
     let samples = Arc::clone(samples);
     let channels = usize::from(config.channels);
+    let max_samples = config.sample_rate.0 as usize * MAX_RECORD_SECONDS;
     device.build_input_stream(
         config,
         move |data: &[T], _| {
-            let mut samples = samples.lock().unwrap();
-            samples.extend(data.chunks_exact(channels).map(|frame| {
+            let mut samples = samples.lock().unwrap_or_else(|e| e.into_inner());
+            let remaining = max_samples.saturating_sub(samples.len());
+            if remaining == 0 {
+                return;
+            }
+            samples.extend(data.chunks_exact(channels).take(remaining).map(|frame| {
                 frame
                     .iter()
                     .map(|&sample| sample.to_sample::<f32>())
