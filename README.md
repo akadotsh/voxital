@@ -9,15 +9,23 @@ Local push-to-talk dictation from your terminal. Hold a key, speak, release — 
 
 ## Quick start (Apple Silicon)
 
+### Homebrew (recommended)
+
+```sh
+brew install akadotsh/tap/voxital
+
+voxital setup   # Pick mode, hold key, mic, sounds, and download whisper-small (488 MB)
+voxital start   # Start push-to-talk in the background
+```
+
+### Build from source
+
 Requires stable Rust (ARM64), Xcode Command Line Tools, CMake, and `curl`:
 
 ```sh
 xcode-select --install
 brew install cmake
 cargo install --path .
-
-voxital setup   # Pick mode, hold key, mic, sounds, and download whisper-small (488 MB)
-voxital start   # Start push-to-talk in the background
 ```
 
 ## Commands
