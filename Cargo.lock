@@ -182,6 +182,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "clack-rs"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1146,6 +1153,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
+ "clack-rs",
  "clap",
  "cpal",
  "crossterm",

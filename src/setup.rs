@@ -1,18 +1,12 @@
-use crate::{
-    audio,
-    keyboard::{RawMode, Shortcut},
-    push_to_talk::HoldKey,
-};
+use crate::{audio, keyboard::Shortcut, push_to_talk::HoldKey};
 use anyhow::{Context, Result, bail, ensure};
+use clack_rs::{Clack, SelectOption, TerminalGuard};
 use clap::ValueEnum;
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    terminal::{Clear, ClearType},
-};
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
     path::PathBuf,
+    process::{Child, Command, Stdio},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -24,14 +18,33 @@ pub enum Sound {
 }
 
 impl Sound {
+    fn cue(self, started: bool) -> Option<&'static str> {
+        match (self, started) {
+            (Self::Classic, _) => Some("Bottle"),
+            (Self::Soft, true) => Some("Purr"),
+            (Self::Soft, false) => Some("Frog"),
+            (Self::Silent, _) => None,
+        }
+    }
+
     pub fn play(self, started: bool) {
-        let cue = match (self, started) {
-            (Self::Classic, _) => "Bottle",
-            (Self::Soft, true) => "Purr",
-            (Self::Soft, false) => "Frog",
-            (Self::Silent, _) => return,
-        };
-        crate::play_cue(cue);
+        if let Some(cue) = self.cue(started) {
+            crate::play_cue(cue);
+        }
+    }
+
+    fn preview(self) -> Option<Child> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let cue = self.cue(true)?;
+        Command::new("/usr/bin/afplay")
+            .arg(format!("/System/Library/Sounds/{cue}.aiff"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
     }
 }
 
@@ -128,33 +141,35 @@ pub fn interactive() -> bool {
 
 pub fn run() -> Result<Option<Settings>> {
     ensure!(interactive(), "Setup requires an interactive terminal");
-    let mut microphones = vec!["System default".to_owned()];
-    microphones.extend(audio::mic_names()?);
+    let mut microphones =
+        vec![SelectOption::new("System default").with_hint("Follow macOS input device")];
+    microphones.extend(audio::mic_names()?.into_iter().map(SelectOption::new));
 
-    let raw = RawMode::enable()?;
-    let mut out = io::stderr().lock();
-    let settings = ask(&mut out, &microphones)?;
+    let mut ui = Clack::new(io::stderr().lock());
+    let guard = TerminalGuard::enter(ui.writer_mut())?;
+    let settings = ask(&mut ui, &microphones)?;
     let download = if settings.is_some() && !crate::models::installed()? {
-        match select(
-            &mut out,
-            "Download Whisper Small (488 MB)?",
-            &["Download now", "Skip"],
-        )? {
+        let choices = [
+            SelectOption::new("Download now").with_hint("488 MB, cached locally"),
+            SelectOption::new("Skip").with_hint("Run `voxital pull whisper-small` later"),
+        ];
+        match ui.select("Download Whisper Small?", &choices)? {
             Some(index) => index == 0,
             None => {
-                drop(raw);
-                writeln!(out, "Setup cancelled.")?;
+                drop(guard);
+                ui.outro_cancel("Setup cancelled.")?;
                 return Ok(None);
             }
         }
     } else {
         false
     };
-    drop(raw);
+    drop(guard);
     if let Some(settings) = &settings {
-        writeln!(out, "Saved to {}", settings.save()?.display())?;
+        let saved = settings.save()?;
+        ui.outro(&format!("Saved to \x1b[2m{}\x1b[0m", saved.display()))?;
     } else {
-        writeln!(out, "Setup cancelled.")?;
+        ui.outro_cancel("Setup cancelled.")?;
     }
     if download {
         crate::models::pull(crate::models::NAME)?;
@@ -162,37 +177,59 @@ pub fn run() -> Result<Option<Settings>> {
     Ok(settings)
 }
 
-fn ask(out: &mut impl Write, microphones: &[String]) -> Result<Option<Settings>> {
-    write!(out, "Voxital setup\r\nUse ↑/↓ and Enter. Esc cancels.\r\n")?;
-    let modes: &[_] = if cfg!(target_os = "macos") {
-        &["Manual recording", "Push-to-talk"]
+fn ask(ui: &mut Clack<impl Write>, microphones: &[SelectOption]) -> Result<Option<Settings>> {
+    ui.intro("Voxital setup")?;
+    let modes: Vec<SelectOption> = if cfg!(target_os = "macos") {
+        vec![
+            SelectOption::new("Push-to-talk")
+                .with_hint("Hold a key to record, release to transcribe"),
+            SelectOption::new("Manual recording")
+                .with_hint("Start and stop with terminal shortcuts"),
+        ]
     } else {
-        &["Manual recording"]
+        vec![
+            SelectOption::new("Manual recording")
+                .with_hint("Start and stop with terminal shortcuts"),
+        ]
     };
-    let Some(mode) = select(out, "Recording mode", modes)? else {
+    let Some(mode) = ui.select("Recording mode", &modes)? else {
         return Ok(None);
     };
     let mut settings = Settings::default();
-    if mode == 1 {
+    let is_push_to_talk = cfg!(target_os = "macos") && mode == 0;
+    if is_push_to_talk {
         let keys = HoldKey::value_variants();
-        let labels: Vec<_> = keys.iter().map(choice_name).collect();
-        let Some(index) = select(out, "Hold key", &labels)? else {
+        let options: Vec<SelectOption> = keys
+            .iter()
+            .map(|key| {
+                let hint = match key {
+                    HoldKey::LeftShift => Some("Recommended for most terminals"),
+                    HoldKey::OptionSpace => Some("Reserved global chord"),
+                    _ => None,
+                };
+                SelectOption::new(choice_name(key)).with_optional_hint(hint)
+            })
+            .collect();
+        let Some(index) = ui.select("Hold key", &options)? else {
             return Ok(None);
         };
         settings.hold = Some(keys[index]);
     } else {
-        let Some(mode) = select(out, "Start recording", &["Immediately", "With a shortcut"])?
-        else {
+        let start_modes = [
+            SelectOption::new("Immediately").with_hint("Begin recording right away"),
+            SelectOption::new("With a shortcut").with_hint("Wait for a key press before recording"),
+        ];
+        let Some(start_mode) = ui.select("Start recording", &start_modes)? else {
             return Ok(None);
         };
-        if mode == 1 {
-            let Some(start) = shortcut(out, "Press your start shortcut", None)? else {
+        if start_mode == 1 {
+            let Some(start) = shortcut(ui, "Press your start shortcut", None)? else {
                 return Ok(None);
             };
             settings.start = Some(start);
         }
         let Some(stop) = shortcut(
-            out,
+            ui,
             "Press your stop shortcut (Enter is the default)",
             settings.start.as_ref(),
         )?
@@ -201,20 +238,55 @@ fn ask(out: &mut impl Write, microphones: &[String]) -> Result<Option<Settings>>
         };
         settings.stop = Some(stop);
     }
-    let Some(mic) = select(out, "Microphone", microphones)? else {
+    let Some(mic) = ui.select("Microphone", microphones)? else {
         return Ok(None);
     };
     settings.mic = (mic > 0).then_some(mic);
 
     if cfg!(target_os = "macos") {
         let sounds = Sound::value_variants();
-        let labels: Vec<_> = sounds.iter().map(choice_name).collect();
-        let Some(index) = select(out, "Recording sounds", &labels)? else {
+        let options: Vec<SelectOption> = sounds
+            .iter()
+            .map(|sound| {
+                let hint = match sound {
+                    Sound::Classic => Some("Bottle sound on start & stop"),
+                    Sound::Soft => Some("Purr on start, Frog on stop"),
+                    Sound::Silent => Some("No sound cues"),
+                };
+                SelectOption::new(choice_name(sound)).with_optional_hint(hint)
+            })
+            .collect();
+        let mut active_preview: Option<Child> = None;
+        let selected = ui.select_with_hook("Recording sounds", &options, |idx| {
+            if let Some(mut child) = active_preview.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            active_preview = sounds[idx].preview();
+        })?;
+        if let Some(mut child) = active_preview.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let Some(index) = selected else {
             return Ok(None);
         };
         settings.sound = sounds[index];
     }
     Ok(Some(settings))
+}
+
+fn shortcut(
+    ui: &mut Clack<impl Write>,
+    label: &str,
+    reserved: Option<&Shortcut>,
+) -> Result<Option<Shortcut>> {
+    Ok(ui.key_capture(
+        label,
+        "Use a different letter, digit, Space, Enter, or Ctrl+letter.",
+        |key| Shortcut::from_event(key).filter(|choice| Some(choice) != reserved),
+        |choice| choice.to_string(),
+    )?)
 }
 
 fn choice_name<T: ValueEnum>(value: &T) -> String {
@@ -227,87 +299,6 @@ fn choice_name<T: ValueEnum>(value: &T) -> String {
 
 fn choice_value<T: ValueEnum>(value: &str) -> Result<T> {
     T::from_str(value, true).map_err(anyhow::Error::msg)
-}
-
-fn select(out: &mut impl Write, label: &str, options: &[impl AsRef<str>]) -> Result<Option<usize>> {
-    write!(out, "╭ {label}\r\n")?;
-    let mut index = 0;
-    loop {
-        write!(out, "\r{}", Clear(ClearType::CurrentLine))?;
-        let width = crossterm::terminal::size()
-            .ok()
-            .map(|(width, _)| usize::from(width))
-            .filter(|&width| width > 0)
-            .unwrap_or(80);
-        let value: String = options[index]
-            .as_ref()
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(width.saturating_sub(20) / 2)
-            .collect();
-        write!(out, "╰ › {value} ({}/{})", index + 1, options.len())?;
-        out.flush()?;
-        match read_key()? {
-            Some(KeyEvent {
-                code: KeyCode::Up, ..
-            }) => index = (index + options.len() - 1) % options.len(),
-            Some(KeyEvent {
-                code: KeyCode::Down,
-                ..
-            }) => index = (index + 1) % options.len(),
-            Some(KeyEvent {
-                code: KeyCode::Enter,
-                ..
-            }) => {
-                write!(out, "\r\n")?;
-                return Ok(Some(index));
-            }
-            None => {
-                write!(out, "\r\n")?;
-                return Ok(None);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn shortcut(
-    out: &mut impl Write,
-    label: &str,
-    reserved: Option<&Shortcut>,
-) -> Result<Option<Shortcut>> {
-    write!(out, "╭ {label}\r\n")?;
-    while let Some(key) = read_key()? {
-        if let Some(choice) = Shortcut::from_event(key)
-            && Some(&choice) != reserved
-        {
-            write!(out, "╰ › {choice}\r\n")?;
-            return Ok(Some(choice));
-        }
-        write!(
-            out,
-            "\r{}Use a different letter, digit, Space, Enter, or Ctrl+letter.",
-            Clear(ClearType::CurrentLine)
-        )?;
-        out.flush()?;
-    }
-    write!(out, "\r\n")?;
-    Ok(None)
-}
-
-fn read_key() -> Result<Option<KeyEvent>> {
-    loop {
-        if let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            if key.code == KeyCode::Esc
-                || (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
-            {
-                return Ok(None);
-            }
-            return Ok(Some(key));
-        }
-    }
 }
 
 #[cfg(test)]
