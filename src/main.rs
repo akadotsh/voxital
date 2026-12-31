@@ -1,4 +1,10 @@
 mod audio;
+#[cfg(target_os = "linux")]
+#[path = "linux/diagnostics.rs"]
+mod diagnostics;
+#[cfg(target_os = "windows")]
+#[path = "windows/diagnostics.rs"]
+mod diagnostics;
 mod inference;
 mod keyboard;
 mod models;
@@ -6,8 +12,14 @@ mod models;
 #[path = "macos/permissions.rs"]
 mod permissions;
 mod push_to_talk;
+#[cfg(target_os = "linux")]
+#[path = "linux/service.rs"]
+mod service;
 #[cfg(target_os = "macos")]
 #[path = "macos/service.rs"]
+mod service;
+#[cfg(target_os = "windows")]
+#[path = "windows/service.rs"]
 mod service;
 mod setup;
 
@@ -75,7 +87,7 @@ struct Listen {
     /// Stop recording and transcribe when this shortcut is pressed
     #[arg(long, env = "VOXITAL_STOP_KEY")]
     stop_key: Option<Shortcut>,
-    /// Enable macOS push-to-talk using Right Command by default
+    /// Enable global push-to-talk (Right Command on macOS, Right Control on Linux/Windows)
     #[arg(long)]
     push_to_talk: bool,
     /// Modifier to hold for push-to-talk (also enables this mode)
@@ -104,6 +116,8 @@ fn run(command: Command) -> Result<()> {
         Command::Doctor => {
             #[cfg(target_os = "macos")]
             permissions::report();
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            diagnostics::report();
             match models::installed() {
                 Ok(true) => println!("whisper-small: installed"),
                 Ok(false) => println!("whisper-small: missing (run voxital pull whisper-small)"),
@@ -224,7 +238,13 @@ fn listen(options: Listen) -> Result<()> {
     if cancelled {
         return Ok(());
     }
-    let clip = clip.context("Check your input device and allow microphone access for your terminal in System Settings > Privacy & Security > Microphone")?;
+    let clip = clip.context(if cfg!(target_os = "macos") {
+        "Check your input device and allow microphone access for your terminal in System Settings > Privacy & Security > Microphone"
+    } else if cfg!(target_os = "windows") {
+        "Check your input device and allow microphone access in Settings > Privacy & security > Microphone"
+    } else {
+        "Check your input device and audio permissions"
+    })?;
     sound.play(false);
     transcribe(&model, &clip)
 }
@@ -244,7 +264,7 @@ enum ServiceAction {
 }
 
 fn service_command(action: ServiceAction) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         match action {
             ServiceAction::Start => service::start(),
@@ -252,22 +272,21 @@ fn service_command(action: ServiceAction) -> Result<()> {
             ServiceAction::Status => service::status(),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = action;
-        anyhow::bail!("Background service management is currently available on macOS")
+        anyhow::bail!("Background service management is not supported on this operating system")
     }
 }
 
+#[cfg(target_os = "macos")]
 fn play_cue(sound: &str) {
-    if cfg!(target_os = "macos") {
-        use std::process::{Command, Stdio};
+    use std::process::{Command, Stdio};
 
-        let _ = Command::new("/usr/bin/afplay")
-            .arg(format!("/System/Library/Sounds/{sound}.aiff"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    let _ = Command::new("/usr/bin/afplay")
+        .arg(format!("/System/Library/Sounds/{sound}.aiff"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }

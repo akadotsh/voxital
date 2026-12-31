@@ -248,6 +248,76 @@ fn prepare(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>> {
         .collect())
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn play_tone(freq_hz: f32, end_freq_hz: f32, duration_ms: u64) {
+    let Some(device) = cpal::default_host().default_output_device() else {
+        return;
+    };
+    let Ok(supported) = device.default_output_config() else {
+        return;
+    };
+    let config = supported.config();
+    let sample_rate = config.sample_rate.0 as f32;
+    let channels = usize::from(config.channels);
+    let total_frames = ((sample_rate * duration_ms as f32) / 1000.0) as usize;
+    if total_frames == 0 || channels == 0 {
+        return;
+    }
+
+    let mut phase = 0.0_f32;
+    let mut samples = Vec::with_capacity(total_frames);
+    for frame in 0..total_frames {
+        let t = frame as f32 / total_frames as f32;
+        let freq = freq_hz + (end_freq_hz - freq_hz) * t;
+        phase += std::f32::consts::TAU * freq / sample_rate;
+        let attack = (t / 0.08).min(1.0);
+        let decay = (1.0 - t).powf(1.8);
+        samples.push(phase.sin() * 0.22 * attack * decay);
+    }
+
+    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => output::<f32>(&device, &config, samples, channels, &cursor),
+        SampleFormat::I16 => output::<i16>(&device, &config, samples, channels, &cursor),
+        SampleFormat::U16 => output::<u16>(&device, &config, samples, channels, &cursor),
+        SampleFormat::I32 => output::<i32>(&device, &config, samples, channels, &cursor),
+        _ => return,
+    };
+    if let Ok(stream) = stream
+        && stream.play().is_ok()
+    {
+        std::thread::sleep(Duration::from_millis(duration_ms + 30));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn output<T: SizedSample + FromSample<f32>>(
+    device: &Device,
+    config: &StreamConfig,
+    samples: Vec<f32>,
+    channels: usize,
+    cursor: &Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    use std::sync::atomic::Ordering;
+
+    let cursor = Arc::clone(cursor);
+    device.build_output_stream(
+        config,
+        move |data: &mut [T], _| {
+            for frame in data.chunks_mut(channels) {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let sample = samples.get(idx).copied().unwrap_or(0.0);
+                let converted = T::from_sample(sample);
+                for slot in frame {
+                    *slot = converted;
+                }
+            }
+        },
+        |_| {},
+        None,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,9 +12,21 @@ fn path() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("VOXITAL_MODEL_DIR").filter(|dir| !dir.is_empty()) {
         return Ok(PathBuf::from(dir).join(FILE));
     }
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir).join("voxital").join("models").join(FILE));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir).join("voxital").join("models").join(FILE));
+    }
     let home =
         env::home_dir().context("Cannot find your home directory. Set VOXITAL_MODEL_DIR.")?;
-    Ok(home.join(".cache/voxital/models").join(FILE))
+    Ok(home
+        .join(".cache")
+        .join("voxital")
+        .join("models")
+        .join(FILE))
 }
 
 fn cached(path: &std::path::Path) -> Result<bool> {

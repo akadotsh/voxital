@@ -10,7 +10,7 @@ description = "Local push-to-talk dictation from your terminal"
 readme = "README.md"
 repository = "https://github.com/akadotsh/voxital"
 homepage = "https://github.com/akadotsh/voxital"
-keywords = ["whisper", "speech-to-text", "cli", "macos", "audio"]
+keywords = ["whisper", "speech-to-text", "cli", "audio", "dictation"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
 [dependencies]
@@ -26,6 +26,18 @@ whisper-rs = "0.16"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"

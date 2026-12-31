@@ -2,11 +2,12 @@ use crate::{audio, keyboard::Shortcut, push_to_talk::HoldKey};
 use anyhow::{Context, Result, bail, ensure};
 use clack_rs::{Clack, SelectOption, TerminalGuard};
 use clap::ValueEnum;
+#[cfg(target_os = "macos")]
+use std::process::{Child, Command, Stdio};
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
     path::PathBuf,
-    process::{Child, Command, Stdio},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -18,6 +19,7 @@ pub enum Sound {
 }
 
 impl Sound {
+    #[cfg(target_os = "macos")]
     fn cue(self, started: bool) -> Option<&'static str> {
         match (self, started) {
             (Self::Classic, _) => Some("Bottle"),
@@ -27,16 +29,30 @@ impl Sound {
         }
     }
 
-    pub fn play(self, started: bool) {
-        if let Some(cue) = self.cue(started) {
-            crate::play_cue(cue);
+    #[cfg(not(target_os = "macos"))]
+    fn tone(self, started: bool) -> Option<(f32, f32, u64)> {
+        match (self, started) {
+            (Self::Classic, true) => Some((660.0, 880.0, 90)),
+            (Self::Classic, false) => Some((660.0, 520.0, 90)),
+            (Self::Soft, true) => Some((440.0, 480.0, 80)),
+            (Self::Soft, false) => Some((380.0, 320.0, 80)),
+            (Self::Silent, _) => None,
         }
     }
 
-    fn preview(self) -> Option<Child> {
-        if !cfg!(target_os = "macos") {
-            return None;
+    pub fn play(self, started: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(cue) = self.cue(started) {
+            crate::play_cue(cue);
         }
+        #[cfg(not(target_os = "macos"))]
+        if let Some((start_hz, end_hz, ms)) = self.tone(started) {
+            crate::audio::play_tone(start_hz, end_hz, ms);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preview(self) -> Option<Child> {
         let cue = self.cue(true)?;
         Command::new("/usr/bin/afplay")
             .arg(format!("/System/Library/Sounds/{cue}.aiff"))
@@ -45,6 +61,15 @@ impl Sound {
             .stderr(Stdio::null())
             .spawn()
             .ok()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn preview(self) {
+        if let Some((start_hz, end_hz, ms)) = self.tone(true) {
+            std::thread::spawn(move || {
+                crate::audio::play_tone(start_hz, end_hz, ms);
+            });
+        }
     }
 }
 
@@ -61,7 +86,13 @@ fn config_path() -> Option<PathBuf> {
     let directory = env::var_os("XDG_CONFIG_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".config")))?;
+        .or_else(|| {
+            #[cfg(target_os = "windows")]
+            if let Some(appdata) = env::var_os("APPDATA").filter(|path| !path.is_empty()) {
+                return Some(PathBuf::from(appdata));
+            }
+            env::home_dir().map(|home| home.join(".config"))
+        })?;
     Some(directory.join("voxital").join("settings"))
 }
 
@@ -142,7 +173,7 @@ pub fn interactive() -> bool {
 pub fn run() -> Result<Option<Settings>> {
     ensure!(interactive(), "Setup requires an interactive terminal");
     let mut microphones =
-        vec![SelectOption::new("System default").with_hint("Follow macOS input device")];
+        vec![SelectOption::new("System default").with_hint("Follow system input device")];
     microphones.extend(audio::mic_names()?.into_iter().map(SelectOption::new));
 
     let mut ui = Clack::new(io::stderr().lock());
@@ -179,7 +210,12 @@ pub fn run() -> Result<Option<Settings>> {
 
 fn ask(ui: &mut Clack<impl Write>, microphones: &[SelectOption]) -> Result<Option<Settings>> {
     ui.intro("Voxital setup")?;
-    let modes: Vec<SelectOption> = if cfg!(target_os = "macos") {
+    let ptt_supported = cfg!(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows"
+    ));
+    let modes: Vec<SelectOption> = if ptt_supported {
         vec![
             SelectOption::new("Push-to-talk")
                 .with_hint("Hold a key to record, release to transcribe"),
@@ -196,18 +232,23 @@ fn ask(ui: &mut Clack<impl Write>, microphones: &[SelectOption]) -> Result<Optio
         return Ok(None);
     };
     let mut settings = Settings::default();
-    let is_push_to_talk = cfg!(target_os = "macos") && mode == 0;
+    let is_push_to_talk = ptt_supported && mode == 0;
     if is_push_to_talk {
         let keys = HoldKey::value_variants();
         let options: Vec<SelectOption> = keys
             .iter()
             .map(|key| {
                 let hint = match key {
-                    HoldKey::LeftShift => Some("Recommended for most terminals"),
-                    HoldKey::OptionSpace => Some("Reserved global chord"),
+                    HoldKey::RightControl if !cfg!(target_os = "macos") => {
+                        Some("Recommended default")
+                    }
+                    HoldKey::LeftShift if cfg!(target_os = "macos") => {
+                        Some("Recommended for most terminals")
+                    }
+                    HoldKey::OptionSpace => Some("Global chord"),
                     _ => None,
                 };
-                SelectOption::new(choice_name(key)).with_optional_hint(hint)
+                SelectOption::new(key.display_label()).with_optional_hint(hint)
             })
             .collect();
         let Some(index) = ui.select("Hold key", &options)? else {
@@ -243,19 +284,28 @@ fn ask(ui: &mut Clack<impl Write>, microphones: &[SelectOption]) -> Result<Optio
     };
     settings.mic = (mic > 0).then_some(mic);
 
-    if cfg!(target_os = "macos") {
-        let sounds = Sound::value_variants();
-        let options: Vec<SelectOption> = sounds
-            .iter()
-            .map(|sound| {
-                let hint = match sound {
+    let sounds = Sound::value_variants();
+    let options: Vec<SelectOption> = sounds
+        .iter()
+        .map(|sound| {
+            let hint = if cfg!(target_os = "macos") {
+                match sound {
                     Sound::Classic => Some("Bottle sound on start & stop"),
                     Sound::Soft => Some("Purr on start, Frog on stop"),
                     Sound::Silent => Some("No sound cues"),
-                };
-                SelectOption::new(choice_name(sound)).with_optional_hint(hint)
-            })
-            .collect();
+                }
+            } else {
+                match sound {
+                    Sound::Classic => Some("Chime on start & stop"),
+                    Sound::Soft => Some("Gentle tone on start & stop"),
+                    Sound::Silent => Some("No sound cues"),
+                }
+            };
+            SelectOption::new(choice_name(sound)).with_optional_hint(hint)
+        })
+        .collect();
+    #[cfg(target_os = "macos")]
+    let selected = {
         let mut active_preview: Option<Child> = None;
         let selected = ui.select_with_hook("Recording sounds", &options, |idx| {
             if let Some(mut child) = active_preview.take() {
@@ -268,11 +318,16 @@ fn ask(ui: &mut Clack<impl Write>, microphones: &[SelectOption]) -> Result<Optio
             let _ = child.kill();
             let _ = child.wait();
         }
-        let Some(index) = selected else {
-            return Ok(None);
-        };
-        settings.sound = sounds[index];
-    }
+        selected
+    };
+    #[cfg(not(target_os = "macos"))]
+    let selected = ui.select_with_hook("Recording sounds", &options, |idx| {
+        sounds[idx].preview();
+    })?;
+    let Some(index) = selected else {
+        return Ok(None);
+    };
+    settings.sound = sounds[index];
     Ok(Some(settings))
 }
 
