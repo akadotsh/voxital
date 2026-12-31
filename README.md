@@ -9,7 +9,7 @@ Local push-to-talk dictation from your terminal. Hold a key, speak, release — 
 
 ## Quick start
 
-### macOS (Homebrew)
+### macOS & Linux (Homebrew)
 
 ```sh
 brew install akadotsh/tap/voxital
