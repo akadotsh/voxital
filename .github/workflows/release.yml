@@ -57,6 +57,12 @@ jobs:
           Compress-Archive -Path dist/* -DestinationPath $archive
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
           "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
+      - name: Upload checksum artifact (Unix)
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256-${{ matrix.target }}
+          path: voxital-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -64,3 +70,79 @@ jobs:
           files: |
             voxital-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.ext }}
             voxital-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.ext }}.sha256
+
+  update-homebrew:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download checksum artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sha256-*
+          path: checksums
+          merge-multiple: true
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          repository: akadotsh/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+      - name: Update Formula/voxital.rb
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          sha_macos_arm="$(awk '{print $1}' "checksums/voxital-${TAG}-aarch64-apple-darwin.tar.gz.sha256")"
+          sha_macos_intel="$(awk '{print $1}' "checksums/voxital-${TAG}-x86_64-apple-darwin.tar.gz.sha256")"
+          sha_linux_x64="$(awk '{print $1}' "checksums/voxital-${TAG}-x86_64-unknown-linux-gnu.tar.gz.sha256")"
+
+          mkdir -p homebrew-tap/Formula
+          cat > homebrew-tap/Formula/voxital.rb <<EOF
+          class Voxital < Formula
+            desc "Local push-to-talk dictation from your terminal"
+            homepage "https://github.com/akadotsh/voxital"
+            version "${version}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/akadotsh/voxital/releases/download/${TAG}/voxital-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${sha_macos_arm}"
+              end
+
+              on_intel do
+                url "https://github.com/akadotsh/voxital/releases/download/${TAG}/voxital-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${sha_macos_intel}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/akadotsh/voxital/releases/download/${TAG}/voxital-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${sha_linux_x64}"
+              end
+            end
+
+            def install
+              bin.install "voxital"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/voxital --version")
+            end
+          end
+          EOF
+      - name: Commit and push formula update
+        working-directory: homebrew-tap
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/voxital.rb
+          if git diff --cached --quiet; then
+            echo "Formula is already up to date"
+            exit 0
+          fi
+          git commit -m "voxital ${TAG#v}"
+          git push
